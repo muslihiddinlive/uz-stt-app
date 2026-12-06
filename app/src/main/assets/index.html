@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Uzbek STT</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0b0d; --fg:#f4f4f1; --dim:#7c7c78; --accent:#3b82f6; --live:#ef4444; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.4 system-ui, sans-serif; overflow: hidden; }
+  body { display: flex; flex-direction: column; padding: max(12px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  header .title { color: var(--dim); font-size: 13px; letter-spacing: .06em; }
+  .chip { background: #1b1b1f; color: var(--fg); border: 1px solid #2c2c31; border-radius: 999px; padding: 8px 14px; font: inherit; font-size: 14px; }
+  .chip:disabled { opacity: .4; }
+  main { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+  #out { max-height: 100%; width: 100%; overflow-y: auto; text-align: center; font-size: clamp(26px, 8vw, 46px); line-height: 1.3; font-weight: 500; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-width: none; }
+  #out::-webkit-scrollbar { display: none; }
+  #out .tail { color: var(--dim); }
+  #hint { color: var(--dim); font-size: 20px; font-weight: 400; }
+  footer { display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  #status { color: var(--dim); font-size: 14px; min-height: 20px; text-align: center; }
+  #mic { width: 84px; height: 84px; border-radius: 50%; border: 0; background: var(--accent); color: #fff; display: grid; place-items: center; transition: transform .15s, background .15s; }
+  #mic:disabled { background: #26262b; color: #555; }
+  #mic:active { transform: scale(.94); }
+  #mic.on { background: var(--live); animation: pulse 1.4s infinite; }
+  #mic svg { width: 38px; height: 38px; fill: currentColor; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(239,68,68,.5); } 70% { box-shadow: 0 0 0 26px rgba(239,68,68,0); } 100% { box-shadow: 0 0 0 0 rgba(239,68,68,0); } }
+</style>
+</head>
+<body>
+<header>
+  <span class="title">OʻZBEKCHA · OFFLINE</span>
+  <span>
+    <button class="chip" id="script">Lotin</button>
+    <button class="chip" id="clear">Tozalash</button>
+  </span>
+</header>
+<main><div id="out"></div></main>
+<footer>
+  <div id="status">Model yuklanmoqda…</div>
+  <button id="mic" disabled aria-label="Mikrofon">
+    <svg id="icMic" viewBox="0 0 24 24"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
+    <svg id="icStop" viewBox="0 0 24 24" style="display:none"><path d="M6 6h12v12H6z"/></svg>
+  </button>
+</footer>
+
+<script id="worker-src" type="text/plain">
+// Recognition worker: tinyasr (WebAssembly, one thread). All the streaming logic (VAD, re-decodes, end of turn) is in
+// the library; this only moves bytes and JSON. Protocol follows the tinyasr web demo.
+let x = null, MEM = null, vad = null, M = 0, S = 0;
+const mem = () => new Uint8Array(MEM.buffer);
+function put(b) { const p = x.tinyasr_alloc(b.length); mem().set(b, p); return [p, b.length]; }
+function cstr(s) { return put(new TextEncoder().encode(s + "\0")); }
+function str(p) { if (!p) return null; const m = mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.slice(p, e)); }
+function free([p, n]) { x.tinyasr_dealloc(p, n); }
+function withPcm(a, f) {
+  const p = x.tinyasr_alloc(a.length * 4);
+  new Float32Array(MEM.buffer, p, a.length).set(a);
+  try { return f(p); } finally { x.tinyasr_dealloc(p, a.length * 4); }
+}
+function stop() {
+  if (!S) return;
+  postMessage({ type: "events", ev: JSON.parse(str(x.tinyasr_session_finish(S))) });
+  x.tinyasr_session_free(S); S = 0;
+}
+onmessage = ev => {
+  const m = ev.data;
+  try {
+    if (m.type === "init") {
+      const now = () => performance.now() / 1000;
+      x = new WebAssembly.Instance(new WebAssembly.Module(m.wasm), { env: { now } }).exports;
+      MEM = x.memory;
+      vad = new Uint8Array(m.vad);
+    } else if (m.type === "model") {
+      const t = performance.now();
+      const a = put(new Uint8Array(m.buf)), v = put(vad), err = x.tinyasr_alloc(256);
+      const mm = x.tinyasr_load(a[0], a[1], v[0], v[1], err, 256);
+      free(a); free(v);
+      const e = str(err); x.tinyasr_dealloc(err, 256);
+      if (!mm) throw new Error(e || "model could not be loaded");
+      M = mm;
+      postMessage({ type: "loaded", ms: performance.now() - t });
+    } else if (m.type === "start") {
+      stop();
+      const l = cstr(m.langs), s0 = cstr(m.start);
+      S = x.tinyasr_session_new(M, l[0], s0[0], x.tinyasr_clock(), 1, 0);
+      free(l); free(s0);
+    } else if (m.type === "audio") {
+      if (S) postMessage({ type: "events", ev: JSON.parse(str(withPcm(m.x, p => x.tinyasr_session_push(S, p, m.x.length)))) });
+    } else if (m.type === "stop") {
+      stop(); postMessage({ type: "stopped" });
+    }
+  } catch (err) { postMessage({ type: "error", text: String(err && err.message || err) }); }
+};
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const out = $("out"), micBtn = $("mic"), statusEl = $("status"), scriptBtn = $("script");
+const setStatus = t => statusEl.textContent = t;
+
+const SCRIPTS = { "uz-Latn": "Lotin", "uz-Cyrl": "Кирилл" };
+let script = "uz-Latn";
+try { const s = localStorage.getItem("script"); if (s in SCRIPTS) script = s; } catch {}
+scriptBtn.textContent = SCRIPTS[script];
+scriptBtn.onclick = () => {
+  if (listening) return;
+  script = script === "uz-Latn" ? "uz-Cyrl" : "uz-Latn";
+  scriptBtn.textContent = SCRIPTS[script];
+  try { localStorage.setItem("script", script); } catch {}
+};
+
+let worker = null, ready = false, listening = false, mic = null;
+let frozenText = "", openW = [], tail = [];
+const frozenEl = document.createElement("span"), openEl = document.createElement("span"), tailEl = document.createElement("span");
+tailEl.className = "tail";
+
+const needSpace = s => s.length > 0 && !s.endsWith("\n");
+const wordsText = (ws, prev) => ws.map((w, i) => ((i || prev) && !w.join ? " " : "") + w.text).join("");
+
+function render() {
+  const empty = !frozenText && !openW.length && !tail.length;
+  if (empty) {
+    const h = document.createElement("span");
+    h.id = "hint";
+    h.textContent = listening ? "Tinglayapman…" : "Mikrofon tugmasini bosing va gapiring";
+    out.replaceChildren(h);
+    return;
+  }
+  if (!out.contains(frozenEl)) out.replaceChildren(frozenEl, openEl, tailEl);
+  const sp = needSpace(frozenText);
+  frozenEl.textContent = frozenText;
+  openEl.textContent = wordsText(openW, sp);
+  tailEl.textContent = wordsText(tail, sp || openW.length > 0);
+  out.scrollTop = out.scrollHeight;
+}
+
+function onEvents(ev) {
+  for (const e of ev) {
+    if (e.type === "commit") {
+      frozenText += wordsText(e.words, needSpace(frozenText));
+      openW = []; tail = [];
+    } else if (e.type === "replace") {
+      frozenText = wordsText(e.words, false);
+      openW = []; tail = [];
+    } else if (e.type === "partial") {
+      openW = e.open || []; tail = e.tail || [];
+    }
+  }
+  render();
+}
+
+function onWorker(ev) {
+  const m = ev.data;
+  if (m.type === "loaded") {
+    ready = true; micBtn.disabled = false;
+    setStatus("Tayyor. Gapirish uchun tugmani bosing.");
+    render();
+  } else if (m.type === "events") {
+    onEvents(m.ev);
+  } else if (m.type === "error") {
+    setStatus("Xatolik: " + m.text);
+    if (listening) stopListening();
+  }
+}
+
+const get = async f => { const r = await fetch(f); if (!r.ok) throw new Error(f + ": " + r.status); return r.arrayBuffer(); };
+async function gunzip(buf) {
+  const b = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
+  if (b[0] !== 0x1f || b[1] !== 0x8b) return buf;
+  return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+}
+
+async function boot() {
+  render();
+  setStatus("Model yuklanmoqda… (bir necha soniya)");
+  // the relaxed-SIMD build where the WebView has it (same results, faster), else the plain one
+  let wasm = await get("tinyasr-relaxed.wasm").catch(() => null);
+  if (!wasm || !WebAssembly.validate(wasm)) wasm = await get("tinyasr.wasm");
+  const vad = await get("silero_vad.onnx.gz").then(gunzip);
+  worker = new Worker(URL.createObjectURL(new Blob([$("worker-src").textContent], { type: "text/javascript" })));
+  worker.onmessage = onWorker;
+  worker.postMessage({ type: "init", wasm, vad }, [wasm, vad]);
+  const model = await get("uz.tzf.gz").then(gunzip);
+  setStatus("Model ishga tushirilmoqda…");
+  worker.postMessage({ type: "model", buf: model }, [model]);
+}
+
+// The microphone at the device's own rate, resampled to 16 kHz in the worklet, 40 ms pieces to onChunk.
+async function openMic(onChunk) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  const ctx = new AudioContext();
+  const proc = `class P extends AudioWorkletProcessor{constructor(){super();this.r=sampleRate/16000;this.t=0;this.p=0;this.q=0;this.o=[]}
+process(i){const c=i[0][0];if(!c)return true;const r=this.r,n=c.length,x=new Float32Array(n);
+for(let j=0;j<n;j++){const a=j>0?c[j-1]:this.p,b=c[j],d=j+1<n?c[j+1]:c[j];x[j]=r>=2?(a+b+d)/3:b}
+let t=this.t;while(t<n-1){const k=Math.floor(t),f=t-k,a=k<0?this.q:x[k];this.o.push(a+(x[k+1]-a)*f);t+=r}
+this.t=t-n;this.p=c[n-1];this.q=x[n-1];
+if(this.o.length>=640){const o=Float32Array.from(this.o);this.o=[];this.port.postMessage(o,[o.buffer])}return true}}
+registerProcessor("p",P)`;
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([proc], { type: "text/javascript" })));
+  const src = ctx.createMediaStreamSource(stream), node = new AudioWorkletNode(ctx, "p");
+  node.port.onmessage = ev => onChunk(ev.data);
+  src.connect(node);
+  if (ctx.state === "suspended") await ctx.resume();
+  return { stream, ctx };
+}
+
+const icMic = $("icMic"), icStop = $("icStop");
+async function startListening() {
+  micBtn.disabled = true;
+  let peak = 0, heard = 0;
+  try {
+    worker.postMessage({ type: "start", langs: script, start: script });
+    mic = await openMic(x => {
+      for (const v of x) peak = Math.max(peak, Math.abs(v));
+      heard += x.length;
+      if (heard >= 3 * 16000 && heard < 3 * 16000 + x.length && peak < 0.001) setStatus("Mikrofondan ovoz kelmayapti — mikrofon yoqilganini tekshiring");
+      worker.postMessage({ type: "audio", x }, [x.buffer]);
+    });
+    if (needSpace(frozenText)) frozenText += "\n";
+    listening = true;
+    micBtn.classList.add("on"); icMic.style.display = "none"; icStop.style.display = "";
+    scriptBtn.disabled = true;
+    setStatus("Tinglayapman…");
+    render();
+  } catch (err) {
+    worker.postMessage({ type: "stop" });
+    setStatus("Mikrofon: " + (err && err.message || err));
+  }
+  micBtn.disabled = false;
+}
+function stopListening() {
+  if (!listening) return;
+  listening = false;
+  if (mic) { mic.stream.getTracks().forEach(t => t.stop()); mic.ctx.close(); mic = null; }
+  worker.postMessage({ type: "stop" });
+  micBtn.classList.remove("on"); icMic.style.display = ""; icStop.style.display = "none";
+  scriptBtn.disabled = false;
+  setStatus("Tayyor. Gapirish uchun tugmani bosing.");
+  render();
+}
+micBtn.onclick = () => { if (!ready) return; listening ? stopListening() : startListening(); };
+$("clear").onclick = () => { frozenText = ""; openW = []; tail = []; render(); };
+document.addEventListener("visibilitychange", () => { if (document.hidden && listening) stopListening(); });
+
+boot().catch(err => setStatus("Ishga tushmadi: " + (err && err.message || err)));
+</script>
+</body>
+</html>

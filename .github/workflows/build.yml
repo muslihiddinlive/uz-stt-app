@@ -1,0 +1,67 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get tinyasr model and WASM engine
+        uses: actions/checkout@v4
+        with:
+          repository: dkaraush/tinyasr
+          path: tinyasr
+          sparse-checkout: |
+            models/uz.tzf.gz
+            models/silero_vad.onnx.gz
+            web/tinyasr.wasm
+            web/tinyasr-relaxed.wasm
+            LICENSE
+          sparse-checkout-cone-mode: false
+
+      - name: Copy assets
+        run: |
+          A=app/src/main/assets
+          mkdir -p "$A"
+          cp tinyasr/models/uz.tzf.gz tinyasr/models/silero_vad.onnx.gz "$A/"
+          cp tinyasr/web/tinyasr.wasm tinyasr/web/tinyasr-relaxed.wasm "$A/"
+          cp tinyasr/LICENSE "$A/LICENSE-tinyasr.txt"
+          ls -la "$A"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle --no-daemon assembleDebug
+
+      - name: Name the APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk uz-stt.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uz-stt-apk
+          path: uz-stt.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" uz-stt.apk \
+            --repo "${{ github.repository }}" \
+            --title "Uzbek STT build ${{ github.run_number }}" \
+            --notes "Debug APK. Install it on an Android phone (allow installs from this source)."
