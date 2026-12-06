@@ -20,7 +20,7 @@ android {
     }
 
     androidResources {
-        noCompress 'gz', 'wasm', 'onnx'
+        noCompress 'gz', 'wasm', 'onnx', 'tzf'
     }
 }
 

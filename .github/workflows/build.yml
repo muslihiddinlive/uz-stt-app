@@ -28,11 +28,12 @@ jobs:
             LICENSE
           sparse-checkout-cone-mode: false
 
-      - name: Copy assets
+      - name: Copy assets (unpacked, no .gz)
         run: |
           A=app/src/main/assets
           mkdir -p "$A"
-          cp tinyasr/models/uz.tzf.gz tinyasr/models/silero_vad.onnx.gz "$A/"
+          gunzip -c tinyasr/models/uz.tzf.gz > "$A/uz.tzf"
+          gunzip -c tinyasr/models/silero_vad.onnx.gz > "$A/silero_vad.onnx"
           cp tinyasr/web/tinyasr.wasm tinyasr/web/tinyasr-relaxed.wasm "$A/"
           cp tinyasr/LICENSE "$A/LICENSE-tinyasr.txt"
           ls -la "$A"
@@ -48,6 +49,9 @@ jobs:
 
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
+
+      - name: List APK assets
+        run: unzip -l app/build/outputs/apk/debug/app-debug.apk | grep assets/
 
       - name: Name the APK
         run: cp app/build/outputs/apk/debug/app-debug.apk uz-stt.apk
